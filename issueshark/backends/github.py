@@ -2,6 +2,7 @@ import time
 
 import sys
 import datetime
+from http import HTTPStatus
 
 from mongoengine import DoesNotExist
 from requests import RequestException
@@ -68,7 +69,6 @@ class GithubBackend(BaseBackend):
         logger.info("Starting the collection process...")
 
         since = None
-        page_number = 1
         seen_issue_ids = set()
         last_updated_at = None
 
@@ -99,7 +99,12 @@ class GithubBackend(BaseBackend):
             if len(issues) < 100:
                 break
 
-            if page_number >= 90 and last_updated_at:
+            if page_number >= 90:
+                if not last_updated_at or last_updated_at == since:
+                    raise GitHubAPIError(
+                        "Cannot reset GitHub pagination at page %s: unable to advance 'since' (last_updated_at=%s, since=%s)."
+                        % (page_number, last_updated_at, since)
+                    )
                 logger.info("Approaching 10k pagination limit. Resetting to page 1 with since=%s" % last_updated_at)
                 page_number = 1
                 since = last_updated_at
@@ -150,18 +155,10 @@ class GithubBackend(BaseBackend):
         new_issue.status = raw_issue['state']
         new_issue.labels = labels
 
-        # Convert all label strings to lowercase for bulletproof matching
-        lowercase_labels = [l.lower() for l in labels]
-
-        if 'bug' in lowercase_labels or 'defect' in lowercase_labels:
-            new_issue.issue_type = 'Bug'
-        elif 'enhancement' in lowercase_labels or 'feature' in lowercase_labels:
-            new_issue.issue_type = 'Enhancement'
-        elif 'task' in lowercase_labels:
-            new_issue.issue_type = 'Task'
+        if raw_issue.get('type') is not None:
+            new_issue.issue_type = raw_issue['type']['name']
         else:
-            # Fallback to keep it from hitting None -> "other"
-            new_issue.issue_type = 'Issue' 
+            new_issue.issue_type = None
             
         # github issues can be pull requests too (gitea is probably the same)
         if 'pull_request' in raw_issue.keys():
@@ -318,43 +315,30 @@ class GithubBackend(BaseBackend):
         if user_url in self.people:
             return self.people[user_url]
 
-        if not hasattr(self, '_people_max_length'):
-            self._people_max_length = {
-                field: getattr(People._fields.get(field), 'max_length', None)
-                for field in ('name', 'email', 'username')
-            }
-
-        try:
-            raw_user = self._send_request(user_url)
-        except Exception:
-            login = user_url.split('/')[-1]
-            raw_user = {'name': login, 'login': login, 'email': 'null'}
-        name = raw_user['name']
-
-        if name is None:
-            name = raw_user['login']
-
-        email = raw_user['email']
-        if email is None:
-            email = 'null'
-
-        username = raw_user['login']
-        if username is None:
-            username = 'null'
-
-        def _truncate(value, field):
-            max_len = self._people_max_length[field]
-            if max_len and len(value) > max_len:
-                logger.warning(
-                    "%s exceeds %s limit (%d chars) for %s; truncating.",
-                    field, People.__name__, max_len, user_url
-                )
-                return value[:max_len - 3] + '...'
-            return value
-
-        name = _truncate(name, 'name')
-        email = _truncate(email, 'email')
-        username = _truncate(username, 'username')
+        if user_url == "https://api.github.com/users/invalid-email-address":
+            name = "invalid-email-address"
+            username = "invalid-email-address"
+            email = "null"
+        else:
+            try:
+                raw_user = self._send_request(user_url)
+            except requests.exceptions.HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    username = user_url.rstrip("/").split("/")[-1]
+                    name = "deleted_%s" % username
+                    email = "null"
+                else:
+                    raise
+            else:
+                name = raw_user['name']
+                if name is None:
+                    name = raw_user['login']
+                email = raw_user['email']
+                if email is None:
+                    email = 'null'
+                username = raw_user['login']
+                if username is None:
+                    username = 'null'
 
         people_id = People.objects(
             name=name,
@@ -383,37 +367,46 @@ class GithubBackend(BaseBackend):
         max_tries = 5
         while tries <= max_tries:
             logger.debug("Sending request to url: %s (Try: %s)" % (url, tries))
-            time.sleep(0.3)
 
             try:
                 resp = requests.get(url, headers=headers, proxies=self.config.get_proxy_dictionary(), auth=auth, timeout=30)
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-                # Handles RemoteDisconnected and socket drops
-                wait_time = tries * 5
-                logger.warning(f"Connection dropped ({e}). Retrying in {wait_time}s... (Try {tries}/{max_tries})")
-                time.sleep(wait_time)
-                tries += 1
-                continue
 
-            if ('X-RateLimit-Remaining' in resp.headers and int(resp.headers['X-RateLimit-Remaining']) <= 1) or resp.status_code in [403, 429]:
-                if 'X-RateLimit-Reset' in resp.headers:
-                    time_when_reset = datetime.datetime.fromtimestamp(float(resp.headers['X-RateLimit-Reset']))
-                    now = datetime.datetime.now()
-                    waiting_time = ((time_when_reset - now).total_seconds()) + 10
+                if resp.status_code == 200:
+                    return resp.json()
 
-                    if waiting_time > 10:
+                if 'Retry-After' in resp.headers:
+                    try:
+                        waiting_time = max(int(resp.headers['Retry-After']) + 1, 1)
+                    except ValueError:
+                        waiting_time = 60  
+                    logger.info("GitHub Retry-After received. Waiting for %s seconds... (Try %s/%s)" % (waiting_time, tries, max_tries))
+                    time.sleep(waiting_time)
+                    tries += 1
+                    continue
+
+                if 'X-RateLimit-Remaining' in resp.headers and int(resp.headers['X-RateLimit-Remaining']) <= 1:
+                    if 'X-RateLimit-Reset' in resp.headers:
+                        time_when_reset = datetime.datetime.fromtimestamp(float(resp.headers['X-RateLimit-Reset']))
+                        now = datetime.datetime.now()
+                        waiting_time = max(((time_when_reset - now).total_seconds()) + 10, 1)
                         logger.info("Github API limit exceeded. Waiting for %0.5f seconds..." % waiting_time)
                         time.sleep(waiting_time)
                         tries = 1
-                        if resp.status_code in [403, 429]:
-                            continue
+                        continue
+  
+                logger.error("Problem with getting data via url %s (status %s). Error: %s" % (url, resp.status_code, resp.text))
+                resp.raise_for_status()
+                break
 
-            if resp.status_code != 200:
-                logger.error("Problem with getting data via url %s. Error: %s" % (url, resp.text))
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.HTTPError) as e:
+                if isinstance(e, requests.exceptions.HTTPError) and e.response is not None and e.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+                    raise
+                # Handles RemoteDisconnected, socket drops, and 5xx server errors
+                wait_time = tries * 5
+                logger.warning(f"Request failed ({e}). Retrying in {wait_time}s... (Try {tries}/{max_tries})")
+                time.sleep(wait_time)
                 tries += 1
-                time.sleep(2)
-            else:
-                return resp.json()
+                continue
 
         raise RequestException("Problem with getting data via url %s." % url)
 
