@@ -420,14 +420,8 @@ class JiraBackend(BaseBackend):
         :param jira_issue_fields: fields of the original jira issue
         :param at_name_jira: attribute name that should be returned
         """
-        parent_key = jira_issue_fields.parent.key
-        existing = Issue.objects(
-            issue_system_ids__in=[i for i in (self.issue_system_id, self.last_system_id) if i],
-            external_id=str(parent_key)
-        ).only('id').first()
-        if existing:
-            return existing.id
-        self.parent_issues[self.issue_id] = parent_key
+        if jira_issue_fields.parent is not None:
+            self.parent_issues[self.issue_id] = jira_issue_fields.parent.key
         return None
 
     def _parse_author_details(self, jira_issue_fields, at_name_jira):
@@ -620,10 +614,10 @@ class JiraBackend(BaseBackend):
 
         # Map jira terminology to our terminology
         try:
-            new_event.status = self.jira_mongo_terminology_mapping[jira_at_name][:50]
+            new_event.status = self.jira_mongo_terminology_mapping[jira_at_name]
         except KeyError:
             logger.warning('Mapping for attribute %s not found.' % jira_at_name)
-            new_event.status = jira_at_name[:50]
+            new_event.status = jira_at_name
 
         if new_event.status == 'assignee_id':
             if getattr(jira_event, 'from') is not None:
