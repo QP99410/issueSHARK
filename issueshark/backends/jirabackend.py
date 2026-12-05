@@ -230,7 +230,7 @@ class JiraBackend(BaseBackend):
                     self.jira_client._get_url('issue/%s?expand=changelog' % jira_issue_id))
                 )
                 issue = self.jira_client.issue(jira_issue_id, expand='changelog')
-                logger.debug('Got fields: %s' % vars(issue.fields))
+                # logger.debug('Got fields: %s' % vars(issue.fields))
                 issue_not_retrieved = False
             except JIRAError:
                 time.sleep(30)
